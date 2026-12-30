@@ -18,6 +18,7 @@ build/
 dist/
 *.egg-info/
 rules/
+Rules/
 
 # -----------------------------
 # IDE / Editor
@@ -58,5 +59,4 @@ unknown_pages.txt
 # -----------------------------
 *.tmp
 *.bak
-parser.py
 /bible2.jsonl

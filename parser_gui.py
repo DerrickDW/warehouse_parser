@@ -1,10 +1,23 @@
 import sys
-import subprocess
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QProcess, Qt
+
+from rules_io import (
+    HYPHENS_RE,
+    add_manual_duplicate_rule,
+    add_valid_part_rule,
+    count_csv_rows,
+    normalize_part_number,
+    read_rule_csv,
+    remove_description_override,
+    remove_manual_duplicate_rules,
+    upsert_correction_rule,
+    upsert_description_override,
+    write_rule_csv,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -68,6 +81,8 @@ class MainWindow(QMainWindow):
         self.current_audit_csv: Optional[Path] = None
         self.current_unknown_df = pd.DataFrame()
         self.current_audit_df = pd.DataFrame()
+        self.parser_process: Optional[QProcess] = None
+        self.resolved_unknown_indices: set[int] = set()
 
         self.base_dir = Path(__file__).resolve().parent
         self.rules_dir = self.base_dir / "Rules"
@@ -86,19 +101,19 @@ class MainWindow(QMainWindow):
         self.pdf_path_edit.setPlaceholderText("Select or drop a PDF...")
         self.pdf_path_edit.setReadOnly(True)
 
-        open_btn = QPushButton("Open PDF")
-        open_btn.clicked.connect(self.choose_pdf)
+        self.open_btn = QPushButton("Open PDF")
+        self.open_btn.clicked.connect(self.choose_pdf)
 
-        run_btn = QPushButton("Run Parser")
-        run_btn.clicked.connect(self.run_parser)
+        self.run_btn = QPushButton("Run Parser")
+        self.run_btn.clicked.connect(self.run_parser)
 
-        refresh_btn = QPushButton("Reload Unknowns")
-        refresh_btn.clicked.connect(self.reload_outputs)
+        self.refresh_btn = QPushButton("Reload Unknowns")
+        self.refresh_btn.clicked.connect(self.reload_outputs)
 
         top_bar.addWidget(self.pdf_path_edit)
-        top_bar.addWidget(open_btn)
-        top_bar.addWidget(run_btn)
-        top_bar.addWidget(refresh_btn)
+        top_bar.addWidget(self.open_btn)
+        top_bar.addWidget(self.run_btn)
+        top_bar.addWidget(self.refresh_btn)
 
         root_layout.addLayout(top_bar)
 
@@ -119,7 +134,6 @@ class MainWindow(QMainWindow):
         self.status_valid = QLabel("—")
         self.status_corrections = QLabel("—")
         self.status_conf_high = QLabel("—")
-        self.status_conf_medium = QLabel("—")
         self.status_conf_low = QLabel("—")
         self.status_desc_overrides = QLabel("—")
         status_layout.addRow("Current PDF:", self.status_pdf)
@@ -128,7 +142,6 @@ class MainWindow(QMainWindow):
         status_layout.addRow("Valid parts:", self.status_valid)
         status_layout.addRow("Corrections:", self.status_corrections)
         status_layout.addRow("Confidence high:", self.status_conf_high)
-        status_layout.addRow("Confidence medium:", self.status_conf_medium)
         status_layout.addRow("Confidence low:", self.status_conf_low)
         status_layout.addRow("Desc overrides:", self.status_desc_overrides)
         left_layout.addWidget(status_group)
@@ -142,7 +155,8 @@ class MainWindow(QMainWindow):
         # Middle panel
         middle = QWidget()
         middle_layout = QVBoxLayout(middle)
-        middle_layout.addWidget(QLabel("Parsed Output Preview"))
+        self.preview_header_label = QLabel("Parsed Output Preview")
+        middle_layout.addWidget(self.preview_header_label)
         self.output_table = QTableWidget()
         middle_layout.addWidget(self.output_table)
         splitter.addWidget(middle)
@@ -256,7 +270,23 @@ class MainWindow(QMainWindow):
         self.status_pdf.setText(path.name)
         self.log(f"Selected PDF: {path}")
 
+    def _show_status_message(self, text: str, timeout_ms: int = 5000):
+        bar = self.statusBar() if hasattr(self, "statusBar") else None
+        if bar is not None:
+            bar.showMessage(text, timeout_ms)
+
+    def _set_running_state(self, running: bool):
+        self.open_btn.setEnabled(not running)
+        self.run_btn.setEnabled(not running)
+        self.refresh_btn.setEnabled(not running)
+        self.drop_area.setEnabled(not running)
+        self.run_btn.setText("Running..." if running else "Run Parser")
+
     def run_parser(self):
+        if self.parser_process is not None and self.parser_process.state() != QProcess.NotRunning:
+            QMessageBox.information(self, "Parser running", "Wait for the current parser run to finish.")
+            return
+
         if not self.current_pdf:
             QMessageBox.warning(self, "No PDF selected", "Select or drop a PDF first.")
             return
@@ -266,28 +296,59 @@ class MainWindow(QMainWindow):
             return
 
         self.log("Running parser...")
-        try:
-            result = subprocess.run(
-                [sys.executable, str(self.parser_path), str(self.current_pdf)],
-                cwd=str(self.base_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Parser failed to launch", str(e))
+        self._show_status_message("Running parser...", 0)
+
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(self.base_dir))
+        proc.readyReadStandardOutput.connect(self._on_parser_stdout)
+        proc.readyReadStandardError.connect(self._on_parser_stderr)
+        proc.finished.connect(self._on_parser_finished)
+        proc.errorOccurred.connect(self._on_parser_error)
+
+        self.parser_process = proc
+        self._set_running_state(True)
+        proc.start(sys.executable, [str(self.parser_path), str(self.current_pdf)])
+
+    def _on_parser_stdout(self):
+        if self.parser_process is None:
+            return
+        data = bytes(self.parser_process.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+        if data:
+            self.log(data)
+
+    def _on_parser_stderr(self):
+        if self.parser_process is None:
+            return
+        data = bytes(self.parser_process.readAllStandardError()).decode("utf-8", errors="replace").strip()
+        if data:
+            self.log(data)
+
+    def _on_parser_error(self, error):
+        if error == QProcess.FailedToStart:
+            self._set_running_state(False)
+            self.parser_process = None
+            self._show_status_message("Parser failed to launch")
+            QMessageBox.critical(self, "Parser failed to launch", f"Could not launch:\n{sys.executable}")
+
+    def _on_parser_finished(self, exit_code: int, exit_status):
+        self._on_parser_stdout()
+        self._on_parser_stderr()
+        self._set_running_state(False)
+        self.parser_process = None
+
+        if exit_status != QProcess.NormalExit or exit_code != 0:
+            self._show_status_message(f"Parser error (exit {exit_code})")
+            QMessageBox.critical(self, "Parser error", f"Parser exited with code {exit_code}.")
             return
 
-        if result.stdout:
-            self.log(result.stdout.strip())
-        if result.stderr:
-            self.log(result.stderr.strip())
-
-        if result.returncode != 0:
-            QMessageBox.critical(self, "Parser error", f"Parser exited with code {result.returncode}.")
-            return
-
+        self._show_status_message("Parser finished")
         self.reload_outputs()
+
+    def closeEvent(self, event):
+        if self.parser_process is not None and self.parser_process.state() != QProcess.NotRunning:
+            self.parser_process.terminate()
+            self.parser_process.waitForFinished(2000)
+        super().closeEvent(event)
 
     def reload_outputs(self):
         if not self.current_pdf:
@@ -318,11 +379,13 @@ class MainWindow(QMainWindow):
             return
 
         self.status_rows.setText(str(len(df)))
-        self.output_table.setRowCount(len(df))
+        if len(df) > 500:
+            self.preview_header_label.setText(f"Parsed Output Preview (showing first 500 of {len(df)} rows)")
+        else:
+            self.preview_header_label.setText("Parsed Output Preview")
+        preview = df.head(500)
         self.output_table.setColumnCount(len(df.columns))
         self.output_table.setHorizontalHeaderLabels([str(c) for c in df.columns])
-
-        preview = df.head(500)
         self.output_table.setRowCount(len(preview))
         for r_idx, (_, row) in enumerate(preview.iterrows()):
             for c_idx, value in enumerate(row.tolist()):
@@ -333,6 +396,7 @@ class MainWindow(QMainWindow):
     def load_unknowns(self):
         self.unknown_list.clear()
         self.current_unknown_df = pd.DataFrame()
+        self.resolved_unknown_indices = set()
 
         if not self.current_unknown_csv or not self.current_unknown_csv.exists():
             self.status_unknowns.setText("0")
@@ -340,13 +404,15 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            df = pd.read_csv(self.current_unknown_csv)
+            df = pd.read_csv(self.current_unknown_csv, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+        except pd.errors.EmptyDataError:
+            df = pd.DataFrame()
         except Exception as e:
             self.log(f"Failed reading unknown parts CSV: {e}")
             self.clear_unknown_details()
             return
 
-        self.current_unknown_df = df.fillna("")
+        self.current_unknown_df = df
         self.status_unknowns.setText(str(len(self.current_unknown_df)))
 
         for _, row in self.current_unknown_df.iterrows():
@@ -362,19 +428,20 @@ class MainWindow(QMainWindow):
     def load_correction_audit_summary(self):
         self.current_audit_df = pd.DataFrame()
         self.status_conf_high.setText("0")
-        self.status_conf_medium.setText("0")
         self.status_conf_low.setText("0")
 
         if not self.current_audit_csv or not self.current_audit_csv.exists():
             return
 
         try:
-            df = pd.read_csv(self.current_audit_csv)
+            df = pd.read_csv(self.current_audit_csv, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+        except pd.errors.EmptyDataError:
+            return
         except Exception as e:
             self.log(f"Failed reading correction audit CSV: {e}")
             return
 
-        self.current_audit_df = df.fillna("")
+        self.current_audit_df = df
         if "confidence" not in self.current_audit_df.columns:
             self.log("Correction audit CSV missing 'confidence' column.")
             return
@@ -388,29 +455,7 @@ class MainWindow(QMainWindow):
         )
 
         self.status_conf_high.setText(str(int(confidence_counts.get("high", 0))))
-        self.status_conf_medium.setText(str(int(confidence_counts.get("medium", 0))))
         self.status_conf_low.setText(str(int(confidence_counts.get("low", 0))))
-        
-
-        try:
-            df = pd.read_csv(self.current_unknown_csv)
-        except Exception as e:
-            self.log(f"Failed reading unknown parts CSV: {e}")
-            self.clear_unknown_details()
-            return
-
-        self.current_unknown_df = df.fillna("")
-        self.status_unknowns.setText(str(len(self.current_unknown_df)))
-
-        for _, row in self.current_unknown_df.iterrows():
-            label = str(row.get("part_number_display") or row.get("part_number_norm") or "(unknown)")
-            item = QListWidgetItem(label)
-            self.unknown_list.addItem(item)
-
-        if len(self.current_unknown_df) > 0:
-            self.unknown_list.setCurrentRow(0)
-        else:
-            self.clear_unknown_details()
 
     def clear_unknown_details(self):
         self.detail_before.clear()
@@ -420,6 +465,9 @@ class MainWindow(QMainWindow):
         self.detail_source.clear()
         self.detail_raw.clear()
         self.correction_target_edit.clear()
+        self.duplicate_part_edit.clear()
+        self.description_part_edit.clear()
+        self.description_override_edit.clear()
 
     def show_unknown_details(self, row_index: int):
         if row_index < 0 or self.current_unknown_df.empty or row_index >= len(self.current_unknown_df):
@@ -442,136 +490,117 @@ class MainWindow(QMainWindow):
         self.description_override_edit.setText("")
 
     def refresh_rule_counts(self):
+        def _fmt(count: Optional[int]) -> str:
+            if count is None:
+                return "missing"
+            if count < 0:
+                return "error"
+            return str(count)
+
         valid_path = self.rules_dir / "valid_part_numbers.csv"
         corrections_path = self.rules_dir / "part_corrections.csv"
         desc_overrides_path = self.rules_dir / "description_overrides.csv"
 
-        valid_count = self.safe_count_rows(valid_path)
-        corrections_count = self.safe_count_rows(corrections_path)
-        desc_override_count = self.safe_count_rows(desc_overrides_path)
-
-        self.status_valid.setText(str(valid_count) if valid_count is not None else "missing")
-        self.status_corrections.setText(str(corrections_count) if corrections_count is not None else "missing")
-        self.status_desc_overrides.setText(str(desc_override_count) if desc_override_count is not None else "missing")
+        self.status_valid.setText(_fmt(self.safe_count_rows(valid_path)))
+        self.status_corrections.setText(_fmt(self.safe_count_rows(corrections_path)))
+        self.status_desc_overrides.setText(_fmt(self.safe_count_rows(desc_overrides_path)))
 
     def safe_count_rows(self, path: Path) -> Optional[int]:
-        if not path.exists():
-            return None
-        try:
-            df = pd.read_csv(path)
-            return len(df)
-        except Exception:
-            return None
+        count = count_csv_rows(path)
+        if count is not None and count < 0:
+            self.log(f"Failed counting rows in {path.name}")
+        return count
+
+    def _mark_unknown_resolved(self, idx: int, badge: str):
+        if idx < 0 or self.current_unknown_df.empty or idx >= len(self.current_unknown_df):
+            return
+        self.resolved_unknown_indices.add(idx)
+        row = self.current_unknown_df.iloc[idx]
+        base_label = str(row.get("part_number_display") or row.get("part_number_norm") or "(unknown)")
+        item = self.unknown_list.item(idx)
+        if item is not None:
+            item.setText(f"✓ [{badge}] {base_label}")
+        total = len(self.current_unknown_df)
+        self.status_unknowns.setText(f"{total} ({len(self.resolved_unknown_indices)} saved — re-run to refresh)")
 
     def add_selected_to_valid_parts(self):
         idx = self.unknown_list.currentRow()
-        if idx < 0 or self.current_unknown_df.empty:
+        if idx < 0 or self.current_unknown_df.empty or idx >= len(self.current_unknown_df):
             QMessageBox.information(self, "No selection", "Select an unknown part first.")
             return
 
         value = str(self.current_unknown_df.iloc[idx].get("part_number_norm", "")).strip()
-        if not value:
-            QMessageBox.warning(self, "Missing part", "Selected row has no normalized part number.")
+        try:
+            added, norm_part = add_valid_part_rule(self.rules_dir, value)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid rule", str(e))
+            self.log(f"Failed adding valid part: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not save valid_part_numbers.csv:\n{e}")
+            self.log(f"Failed saving valid_part_numbers.csv: {e}")
             return
 
-        path = self.rules_dir / "valid_part_numbers.csv"
-        self.rules_dir.mkdir(parents=True, exist_ok=True)
-
-        if path.exists():
-            df = pd.read_csv(path)
-            if "part_number" not in df.columns:
-                QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain a 'part_number' column.")
-                return
+        if added:
+            msg = f"Added to valid parts: {norm_part}"
         else:
-            df = pd.DataFrame(columns=["part_number"])
-
-        existing = set(df["part_number"].astype(str).str.strip().str.upper())
-        if value.upper() not in existing:
-            df.loc[len(df)] = {"part_number": value}
-            df = df.drop_duplicates(subset=["part_number"])
-            df = df.sort_values("part_number")
-            df.to_csv(path, index=False)
-            self.log(f"Added to valid parts: {value}")
-        else:
-            self.log(f"Already in valid parts: {value}")
-
+            msg = f"Already in valid parts: {norm_part}"
+        self.log(msg)
+        self._show_status_message(msg)
+        self._mark_unknown_resolved(idx, "Added to Valid")
         self.refresh_rule_counts()
 
     def add_selected_correction(self):
         idx = self.unknown_list.currentRow()
-        if idx < 0 or self.current_unknown_df.empty:
+        if idx < 0 or self.current_unknown_df.empty or idx >= len(self.current_unknown_df):
             QMessageBox.information(self, "No selection", "Select an unknown part first.")
             return
 
-        target = self.correction_target_edit.text().strip().upper()
-        before = str(self.current_unknown_df.iloc[idx].get("part_number_before_correction", "")).strip().upper()
+        target = self.correction_target_edit.text().strip()
+        before = str(self.current_unknown_df.iloc[idx].get("part_number_before_correction", "")).strip()
         if not before:
-            before = str(self.current_unknown_df.iloc[idx].get("part_number_norm", "")).strip().upper()
+            before = str(self.current_unknown_df.iloc[idx].get("part_number_norm", "")).strip()
 
-        if not before or not target:
-            QMessageBox.warning(self, "Missing values", "Need both a source part and a correction target.")
+        try:
+            action, bad, good = upsert_correction_rule(self.rules_dir, before, target)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid correction", str(e))
+            self.log(f"Failed saving correction: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not save part_corrections.csv:\n{e}")
+            self.log(f"Failed saving part_corrections.csv: {e}")
             return
 
-        path = self.rules_dir / "part_corrections.csv"
-        self.rules_dir.mkdir(parents=True, exist_ok=True)
-
-        if path.exists():
-            df = pd.read_csv(path)
-            required = {"bad_part", "good_part"}
-            if not required.issubset(df.columns):
-                QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain bad_part,good_part columns.")
-                return
-        else:
-            df = pd.DataFrame(columns=["bad_part", "good_part"])
-
-        mask = df["bad_part"].astype(str).str.strip().str.upper() == before
-        if mask.any():
-            df.loc[mask, "good_part"] = target
-            self.log(f"Updated correction: {before} -> {target}")
-        else:
-            df.loc[len(df)] = {"bad_part": before, "good_part": target}
-            self.log(f"Added correction: {before} -> {target}")
-
-        df = df.drop_duplicates(subset=["bad_part"], keep="last")
-        df = df.sort_values("bad_part")
-        df.to_csv(path, index=False)
-
+        msg = f"{action.capitalize()} correction: {bad} -> {good}"
+        self.log(msg)
+        self._show_status_message(msg)
+        self._mark_unknown_resolved(idx, f"Corrected -> {good}")
         self.refresh_rule_counts()
 
     def add_duplicate_rule(self, part_number: str, rule_type: str):
-        path = self.rules_dir / "duplicate_parts_manual.csv"
-        self.rules_dir.mkdir(parents=True, exist_ok=True)
-
-        if path.exists():
-            df = pd.read_csv(path)
-            required = {"part_number", "type"}
-            if not required.issubset(df.columns):
-                QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain part_number,type columns.")
-                return
-        else:
-            df = pd.DataFrame(columns=["part_number", "type"])
-
-        part_number = str(part_number).strip().upper()
-        rule_type = str(rule_type).strip().upper()
-
-        mask = (
-            df["part_number"].astype(str).str.strip().str.upper().eq(part_number)
-            & df["type"].astype(str).str.strip().str.upper().eq(rule_type)
-        )
-
-        if mask.any():
-            self.log(f"Duplicate rule already exists: {part_number} -> {rule_type}")
+        try:
+            added, part_norm, type_norm = add_manual_duplicate_rule(self.rules_dir, part_number, rule_type)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid duplicate rule", str(e))
+            self.log(f"Failed saving duplicate rule: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not save duplicate_parts_manual.csv:\n{e}")
+            self.log(f"Failed saving duplicate_parts_manual.csv: {e}")
             return
 
-        df.loc[len(df)] = {"part_number": part_number, "type": rule_type}
-        df = df.drop_duplicates(subset=["part_number", "type"])
-        df = df.sort_values(["part_number", "type"])
-        df.to_csv(path, index=False)
-        self.log(f"Added duplicate rule: {part_number} -> {rule_type}")
+        if added:
+            msg = f"Added duplicate rule: {part_norm} -> {type_norm}"
+        else:
+            msg = f"Duplicate rule already exists: {part_norm} -> {type_norm}"
+        self.log(msg)
+        self._show_status_message(msg)
+        self.refresh_rule_counts()
 
     def add_selected_duplicate_rule(self):
-        part_number = self.duplicate_part_edit.text().strip().upper()
-        rule_type = self.duplicate_type_combo.currentText().strip().upper()
+        part_number = self.duplicate_part_edit.text().strip()
+        rule_type = self.duplicate_type_combo.currentText().strip()
 
         if not part_number:
             QMessageBox.warning(self, "Missing part", "Select an unknown part or type a part number first.")
@@ -580,99 +609,79 @@ class MainWindow(QMainWindow):
         self.add_duplicate_rule(part_number, rule_type)
 
     def remove_selected_duplicate_rules(self):
-        part_number = self.duplicate_part_edit.text().strip().upper()
+        part_number = self.duplicate_part_edit.text().strip()
         if not part_number:
             QMessageBox.warning(self, "Missing part", "Select an unknown part or type a part number first.")
             return
 
-        path = self.rules_dir / "duplicate_parts_manual.csv"
-        if not path.exists():
-            self.log("No duplicate_parts_manual.csv found.")
+        try:
+            removed, part_norm = remove_manual_duplicate_rules(self.rules_dir, part_number)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid part", str(e))
+            self.log(f"Failed removing duplicate rules: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not update duplicate_parts_manual.csv:\n{e}")
+            self.log(f"Failed updating duplicate_parts_manual.csv: {e}")
             return
 
-        df = pd.read_csv(path)
-        required = {"part_number", "type"}
-        if not required.issubset(df.columns):
-            QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain part_number,type columns.")
+        if removed == 0:
+            msg = f"No manual duplicate rules found for: {part_norm}"
+            self.log(msg)
+            self._show_status_message(msg)
             return
 
-        before = len(df)
-        df = df[~df["part_number"].astype(str).str.strip().str.upper().eq(part_number)]
-        after = len(df)
-
-        if after == before:
-            self.log(f"No manual duplicate rules found for: {part_number}")
-            return
-
-        df.to_csv(path, index=False)
-        self.log(f"Removed manual duplicate rules for: {part_number}")
-
+        msg = f"Removed {removed} manual duplicate rule(s) for: {part_norm}"
+        self.log(msg)
+        self._show_status_message(msg)
         self.refresh_rule_counts()
 
     def save_selected_description_override(self):
-        part_number = self.description_part_edit.text().strip().upper()
+        part_number = self.description_part_edit.text().strip()
         description_text = self.description_override_edit.text().strip()
 
-        if not part_number:
-            QMessageBox.warning(self, "Missing part", "Select an unknown part or type a part number first.")
+        try:
+            action, part_norm = upsert_description_override(self.rules_dir, part_number, description_text)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid description override", str(e))
+            self.log(f"Failed saving description override: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not save description_overrides.csv:\n{e}")
+            self.log(f"Failed saving description_overrides.csv: {e}")
             return
 
-        if not description_text:
-            QMessageBox.warning(self, "Missing description", "Enter description override text first.")
-            return
-
-        path = self.rules_dir / "description_overrides.csv"
-        self.rules_dir.mkdir(parents=True, exist_ok=True)
-
-        if path.exists():
-            df = pd.read_csv(path)
-            required = {"part_number", "description_override"}
-            if not required.issubset(df.columns):
-                QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain part_number,description_override columns.")
-                return
-        else:
-            df = pd.DataFrame(columns=["part_number", "description_override"])
-
-        mask = df["part_number"].astype(str).str.strip().str.upper() == part_number
-        if mask.any():
-            df.loc[mask, "description_override"] = description_text
-            self.log(f"Updated description override: {part_number}")
-        else:
-            df.loc[len(df)] = {"part_number": part_number, "description_override": description_text}
-            self.log(f"Added description override: {part_number}")
-
-        df = df.drop_duplicates(subset=["part_number"], keep="last")
-        df = df.sort_values("part_number")
-        df.to_csv(path, index=False)
+        msg = f"{action.capitalize()} description override: {part_norm}"
+        self.log(msg)
+        self._show_status_message(msg)
         self.refresh_rule_counts()
 
     def remove_selected_description_override(self):
-        part_number = self.description_part_edit.text().strip().upper()
+        part_number = self.description_part_edit.text().strip()
         if not part_number:
             QMessageBox.warning(self, "Missing part", "Select an unknown part or type a part number first.")
             return
 
-        path = self.rules_dir / "description_overrides.csv"
-        if not path.exists():
-            self.log("No description_overrides.csv found.")
+        try:
+            removed, part_norm = remove_description_override(self.rules_dir, part_number)
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid part", str(e))
+            self.log(f"Failed removing description override: {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Save failed", f"Could not update description_overrides.csv:\n{e}")
+            self.log(f"Failed updating description_overrides.csv: {e}")
             return
 
-        df = pd.read_csv(path)
-        required = {"part_number", "description_override"}
-        if not required.issubset(df.columns):
-            QMessageBox.critical(self, "Bad CSV", f"{path.name} must contain part_number,description_override columns.")
+        if removed == 0:
+            msg = f"No description override found for: {part_norm}"
+            self.log(msg)
+            self._show_status_message(msg)
             return
 
-        before = len(df)
-        df = df[~df["part_number"].astype(str).str.strip().str.upper().eq(part_number)]
-        after = len(df)
-
-        if after == before:
-            self.log(f"No description override found for: {part_number}")
-            return
-
-        df.to_csv(path, index=False)
-        self.log(f"Removed description override: {part_number}")
+        msg = f"Removed description override: {part_norm}"
+        self.log(msg)
+        self._show_status_message(msg)
         self.refresh_rule_counts()
 
 

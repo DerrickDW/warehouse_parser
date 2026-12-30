@@ -1,14 +1,21 @@
-import os
-print("RUNNING:", __file__)
-print("CWD:", os.getcwd())
 import re
-import pdfplumber
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
 from openpyxl import Workbook
 import sys
 from pathlib import Path
 import csv
-from datetime import datetime
-import pandas as pd
+
+from rules_io import (
+    HYPHENS_RE,
+    normalize_part_for_validation,
+    part_lookup_candidates,
+    read_csv_strings,
+)
+
+_part_lookup_candidates = part_lookup_candidates
 
 DEBUG = False
 if DEBUG:
@@ -24,9 +31,9 @@ def extract_po(page_text: str) -> str:
     return m.group(1) if m else ""
 
 
-# --- Items (core accuracy: Qty + A- + Line/Item only) ---
+# --- Items (core accuracy: Qty + A-/R- + Line/Item only) ---
 ITEM_LINE_RE = re.compile(
-    r"^\s*(?P<qty>\d{1,6})\s+A\s*-\s*(?P<item>\S+)\s*(?P<desc>.*\S)?\s*$",
+    r"^\s*(?P<qty>\d{1,6})\s+(?P<prefix>[AR])\s*-\s*(?P<item>\S+)\s*(?P<desc>.*\S)?\s*$",
     re.IGNORECASE,
 )
 
@@ -56,38 +63,23 @@ DESC_TRAILING_MFGNUM_RE = re.compile(
     re.IGNORECASE,
 )
 
-HYPHENS_RE = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2212]")
-
-def normalize_part_for_validation(s: str) -> str:
-    """Strip parentheses text and normalize spacing/case for dictionary checks only."""
-    if s is None:
-        return ""
-    s = str(s).strip()
-    if not s:
-        return ""
-    s = HYPHENS_RE.sub("-", s)
-    s = s.split("(", 1)[0].strip()     # strip (DESC) etc
-    s = re.sub(r"\s+", "", s)          # remove whitespace
-    s = s.upper()
-    s = re.sub(r"-{2,}", "-", s)
-    return s
-
 def load_part_corrections(csv_path: Path) -> dict[str, str]:
     if not csv_path.exists():
         print(f"[WARN] corrections file not found: {csv_path} (corrections disabled)")
         return {}
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
+    df = read_csv_strings(csv_path)
+    if df is None or df.empty:
+        return {}
     if not {"bad_part", "good_part"}.issubset(df.columns):
         print(f"[WARN] {csv_path} must have columns bad_part,good_part (corrections disabled)")
         return {}
 
     mapping = {}
-    for _, r in df.iterrows():
-        bad = normalize_part_for_validation(r.get("bad_part"))
-        good = normalize_part_for_validation(r.get("good_part"))
-        if bad and good:
+    for raw_bad, raw_good in zip(df["bad_part"].tolist(), df["good_part"].tolist()):
+        bad = normalize_part_for_validation(raw_bad)
+        good = normalize_part_for_validation(raw_good)
+        if bad and good and bad != good:
             mapping[bad] = good
 
     print(f"[OK] Loaded {len(mapping)} corrections from {csv_path}")
@@ -99,19 +91,18 @@ def load_scraped_parts(csv_path: Path) -> dict[str, str]:
         print(f"[WARN] scraped parts file not found: {csv_path} (scraped catalog disabled)")
         return {}
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
+    df = read_csv_strings(csv_path)
+    if df is None or df.empty:
+        return {}
     if not {"part_number", "part_description"}.issubset(df.columns):
         print(f"[WARN] {csv_path} must have columns part_number,part_description (scraped catalog disabled)")
         return {}
 
     mapping = {}
-    for _, r in df.iterrows():
-        scraped_part = normalize_part_for_validation(r.get("part_number"))
-        scraped_desc = str(r.get("part_description") or "").strip()
-        if not scraped_part:
-            continue
-        if scraped_desc:
+    for raw_part, raw_desc in zip(df["part_number"].tolist(), df["part_description"].tolist()):
+        scraped_part = normalize_part_for_validation(raw_part)
+        scraped_desc = str(raw_desc).strip()
+        if scraped_part and scraped_desc:
             mapping[scraped_part] = scraped_desc
 
     print(f"[OK] Loaded {len(mapping)} scraped parts w/ descriptions from {csv_path}")
@@ -123,26 +114,19 @@ def load_valid_parts(csv_path: Path) -> set[str]:
         print(f"[WARN] valid parts file not found: {csv_path} (validation disabled)")
         return set()
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
+    df = read_csv_strings(csv_path)
+    if df is None or df.empty:
+        return set()
     if "part_number" not in df.columns:
         print(f"[WARN] {csv_path} missing 'part_number' column (validation disabled)")
         return set()
 
     parts = set()
-    for raw in df["part_number"].astype(str).tolist():
+    for raw in df["part_number"].tolist():
         p = normalize_part_for_validation(raw)
         if not p:
             continue
-        parts.add(p)
-
-        # ALSO add a variant without leading "A-" if present
-        if p.startswith("A-") and len(p) > 2:
-            parts.add(p[2:])
-
-        # ALSO add a variant with leading "A-" if missing
-        if not p.startswith("A-"):
-            parts.add("A-" + p)
+        parts.update(part_lookup_candidates(p))
 
     parts.discard("")
     print(f"[OK] Loaded {len(parts)} valid part variants from {csv_path}")
@@ -166,21 +150,18 @@ def load_duplicate_rules(rules_dir: Path) -> dict[str, list[str]]:
         if not path.exists():
             continue
 
-        try:
-            df = pd.read_csv(path)
-        except Exception as e:
-            print(f"[WARN] Failed reading duplicate rules file {path}: {e}")
+        df = read_csv_strings(path)
+        if df is None or df.empty:
             continue
 
-        df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
         required = {"part_number", "type"}
         if not required.issubset(df.columns):
             print(f"[WARN] {path.name} must contain columns: part_number,type")
             continue
 
-        for _, r in df.iterrows():
-            part = normalize_part_for_validation(r.get("part_number"))
-            typ = str(r.get("type") or "").strip().upper()
+        for raw_part, raw_type in zip(df["part_number"].tolist(), df["type"].tolist()):
+            part = normalize_part_for_validation(raw_part)
+            typ = str(raw_type).strip().upper()
 
             if not part or not typ:
                 continue
@@ -196,8 +177,9 @@ def load_description_overrides(csv_path: Path) -> dict[str, str]:
         print(f"[WARN] description overrides file not found: {csv_path} (description overrides disabled)")
         return {}
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
+    df = read_csv_strings(csv_path)
+    if df is None or df.empty:
+        return {}
 
     required = {"part_number", "description_override"}
     if not required.issubset(df.columns):
@@ -205,9 +187,9 @@ def load_description_overrides(csv_path: Path) -> dict[str, str]:
         return {}
 
     mapping = {}
-    for _, r in df.iterrows():
-        part = normalize_part_for_validation(r.get("part_number"))
-        desc = str(r.get("description_override") or "").strip()
+    for raw_part, raw_desc in zip(df["part_number"].tolist(), df["description_override"].tolist()):
+        part = normalize_part_for_validation(raw_part)
+        desc = str(raw_desc).strip()
         if part and desc:
             mapping[part] = desc
 
@@ -216,7 +198,11 @@ def load_description_overrides(csv_path: Path) -> dict[str, str]:
 
 def write_unknown_parts_csv(unknown_rows: list[dict], out_path: Path):
     if not unknown_rows:
-        print("[OK] No unknown parts found.")
+        if out_path.exists():
+            out_path.unlink()
+            print(f"[OK] No unknown parts found. Removed stale file: {out_path}")
+        else:
+            print("[OK] No unknown parts found.")
         return
 
     # de-dupe by normalized part
@@ -247,7 +233,11 @@ def write_unknown_parts_csv(unknown_rows: list[dict], out_path: Path):
 # NEW HELPER
 def write_correction_audit_csv(audit_rows: list[dict], out_path: Path):
     if not audit_rows:
-        print("[OK] No correction audit rows to write.")
+        if out_path.exists():
+            out_path.unlink()
+            print(f"[OK] No correction audit rows to write. Removed stale file: {out_path}")
+        else:
+            print("[OK] No correction audit rows to write.")
         return
 
     headers = [
@@ -315,6 +305,10 @@ def clean_desc(desc: str) -> str:
 def normalize_item_token(tok: str) -> str:
     t = (tok or "").strip()
 
+    # OCR sometimes misreads leading 'C' as '(' (e.g. A-(211017 -> A-C211017)
+    if t.startswith("(") and len(t) > 1 and t[1].isalnum():
+        t = "C" + t[1:]
+
     # strip stray punctuation around token early
     t = t.strip(".,;:()[]{}")
 
@@ -374,25 +368,25 @@ def extract_items(
             continue
 
         qty = int(m.group("qty"))
+        prefix = m.group("prefix").upper()
 
         item_raw = m.group("item")
         item = normalize_item_token(item_raw)
 
         desc = clean_desc((m.group("desc") or "").strip())
 
-        part_raw = f"A-{item}"  # what OCR gave you (normalized token but not corrected)
+        part_raw = f"{prefix}-{item}"  # what OCR gave you (normalized token but not corrected)
         original_part_norm = normalize_part_for_validation(part_raw)
 
         # Apply correction (if any)
         corrected_part_norm = original_part_norm
-        if corrections and corrected_part_norm in corrections:
-            corrected_part_norm = corrections[corrected_part_norm]
+        if corrections:
+            for cand in part_lookup_candidates(original_part_norm):
+                if cand in corrections:
+                    corrected_part_norm = corrections[cand]
+                    break
 
-        part_candidates = {corrected_part_norm}
-        if corrected_part_norm.startswith("A-") and len(corrected_part_norm) > 2:
-            part_candidates.add(corrected_part_norm[2:])
-        else:
-            part_candidates.add("A-" + corrected_part_norm)
+        part_candidates = part_lookup_candidates(corrected_part_norm)
 
         scraped_hit = False
         scraped_desc = ""
@@ -405,8 +399,11 @@ def extract_items(
 
         # OCR description → CSV overrides → scraped wins on conflict
         final_desc = desc
-        if description_overrides and corrected_part_norm in description_overrides:
-            final_desc = description_overrides[corrected_part_norm]
+        if description_overrides:
+            for p in part_candidates:
+                if p in description_overrides:
+                    final_desc = description_overrides[p]
+                    break
         if scraped_hit and scraped_desc:
             final_desc = scraped_desc
         
@@ -416,14 +413,19 @@ def extract_items(
 
         correction_applied = corrected_part_norm != original_part_norm
 
-        in_valid_parts = any(p in valid_parts for p in part_candidates) if valid_parts else True
-        is_valid = (
-            in_valid_parts or (bool(scraped_parts) and scraped_hit) if valid_parts else True
-        )
+        if valid_parts:
+            in_valid_parts = any(p in valid_parts for p in part_candidates)
+            is_valid = in_valid_parts or (bool(scraped_parts) and scraped_hit)
+        else:
+            in_valid_parts = False
+            is_valid = True
 
         if scraped_hit:
             confidence = "high"
             confidence_reason = "scraped_catalog_match"
+        elif not valid_parts:
+            confidence = "high"
+            confidence_reason = "validation_disabled"
         elif in_valid_parts and not correction_applied:
             confidence = "high"
             confidence_reason = "exact_valid_match"
@@ -464,7 +466,9 @@ def extract_items(
         if DEBUG:
             print("ITEM:", qty, part_for_output, "|", final_desc, "|", confidence, confidence_reason)
 
-        output_types = duplicate_rules.get(corrected_part_norm, [])
+        output_types = sorted(
+            {t for p in part_candidates for t in duplicate_rules.get(p, [])}
+        )
 
         if output_types:
             for output_type in output_types:
@@ -526,6 +530,10 @@ def main():
     description_overrides = load_description_overrides(rules_dir / "description_overrides.csv")
     unknown_parts = []
     correction_audit = []
+
+    if pdfplumber is None:
+        print("[ERROR] pdfplumber is not installed. Run: pip install -r requirements.txt")
+        sys.exit(1)
 
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:

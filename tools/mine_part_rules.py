@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 mine_part_rules.py
 
 Mines historical Excel sheets to generate:
@@ -206,16 +206,25 @@ def iter_excel_files(root: Path, recursive: bool) -> list[Path]:
     return sorted(set(files))
 
 
+def _read_existing_csv(path: Path) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(path, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    df.columns = [str(c).strip().lower().replace(" ", "_") for c in df.columns]
+    return df
+
+
 def read_workbook_safely(path: Path) -> dict[str, pd.DataFrame]:
     try:
-        xls = pd.ExcelFile(path)
-        out = {}
-        for sheet in xls.sheet_names:
-            try:
-                out[sheet] = pd.read_excel(xls, sheet_name=sheet)
-            except Exception:
-                continue
-        return out
+        with pd.ExcelFile(path) as xls:
+            out = {}
+            for sheet in xls.sheet_names:
+                try:
+                    out[sheet] = pd.read_excel(xls, sheet_name=sheet)
+                except Exception:
+                    continue
+            return out
     except Exception:
         return {}
 
@@ -281,8 +290,11 @@ def mine_rules(
             total_docs += 1
             doc_part_types = defaultdict(set)
 
-            for _, row in df.iterrows():
-                part = parse_part_cell(row.get(part_col))
+            part_values = df[part_col].tolist()
+            type_values = df[type_col].tolist() if type_col is not None else [None] * len(part_values)
+
+            for raw_part, raw_type in zip(part_values, type_values):
+                part = parse_part_cell(raw_part)
                 if not part or len(part) < min_part_len:
                     continue
 
@@ -292,7 +304,7 @@ def mine_rules(
                 _ = doc_part_types[part]
 
                 if type_col is not None:
-                    t = normalize_type(row.get(type_col))
+                    t = normalize_type(raw_type)
                     if t:
                         doc_part_types[part].add(t)
                         overall_types[part].add(t)
@@ -316,7 +328,7 @@ def mine_rules(
         multi = docs_with_multitype.get(part, 0)
         rate = (multi / total) if total else 0.0
 
-        if (multi >= min_dupe_docs) or (rate >= min_dupe_rate):
+        if (multi >= min_dupe_docs) and (rate >= min_dupe_rate):
             types = sorted(overall_types.get(part, set()))
             if len(types) >= 2:
                 dupe_rows.append({
@@ -331,10 +343,13 @@ def mine_rules(
     valid_path = out_dir / "valid_part_numbers.csv"
 
     if append_mode and valid_path.exists():
-        old = pd.read_csv(valid_path)
-        old.columns = [str(c).strip().lower().replace(" ", "_") for c in old.columns]
+        old = _read_existing_csv(valid_path)
         if "part_number" in old.columns:
-            old_parts = set(old["part_number"].astype(str).str.strip())
+            old_parts = {
+                normalize_part_number(p)
+                for p in old["part_number"].tolist()
+                if normalize_part_number(p)
+            }
             valid_parts |= old_parts
 
     valid_df = pd.DataFrame({"part_number": sorted(valid_parts)})
@@ -343,26 +358,36 @@ def mine_rules(
     # -----------------------------
     # PART FREQUENCY (append-aware)
     # -----------------------------
-    freq_new = pd.DataFrame(
-        [{"part_number": p, "count": c} for p, c in part_row_counts.items()]
-    )
+    if part_row_counts:
+        freq_new = pd.DataFrame(
+            [{"part_number": p, "count": c} for p, c in part_row_counts.items()]
+        )
+    else:
+        freq_new = pd.DataFrame(columns=["part_number", "count"])
     freq_path = out_dir / "part_number_frequency.csv"
 
     if append_mode and freq_path.exists():
-        old = pd.read_csv(freq_path)
-        old.columns = [str(c).strip().lower().replace(" ", "_") for c in old.columns]
-
-        combined = pd.concat([old, freq_new], ignore_index=True)
-        combined["part_number"] = combined["part_number"].astype(str).str.strip()
-        combined["count"] = pd.to_numeric(combined["count"], errors="coerce").fillna(0).astype(int)
-
-        freq_df = (
-            combined.groupby("part_number", as_index=False)["count"]
-            .sum()
-            .sort_values(["count", "part_number"], ascending=[False, True])
-        )
+        old = _read_existing_csv(freq_path)
+        if not old.empty and {"part_number", "count"}.issubset(old.columns):
+            combined = pd.concat([old, freq_new], ignore_index=True)
+        else:
+            combined = freq_new.copy()
+        if not combined.empty:
+            combined["part_number"] = combined["part_number"].map(normalize_part_number)
+            combined = combined[combined["part_number"] != ""].copy()
+            combined["count"] = pd.to_numeric(combined["count"], errors="coerce").fillna(0).astype(int)
+            freq_df = (
+                combined.groupby("part_number", as_index=False)["count"]
+                .sum()
+                .sort_values(["count", "part_number"], ascending=[False, True])
+            )
+        else:
+            freq_df = pd.DataFrame(columns=["part_number", "count"])
     else:
-        freq_df = freq_new.sort_values(["count", "part_number"], ascending=[False, True])
+        if not freq_new.empty:
+            freq_df = freq_new.sort_values(["count", "part_number"], ascending=[False, True])
+        else:
+            freq_df = pd.DataFrame(columns=["part_number", "count"])
 
     freq_df.to_csv(freq_path, index=False)
 
@@ -381,30 +406,35 @@ def mine_rules(
                 "pct": round(pct, 4),
             })
 
-    ptf_new = pd.DataFrame(ptf_rows)
+    ptf_new = pd.DataFrame(ptf_rows, columns=["part_number", "type", "count", "pct"])
     ptf_path = out_dir / "part_type_frequency.csv"
 
     if append_mode and ptf_path.exists():
-        old = pd.read_csv(ptf_path)
-        old.columns = [str(c).strip().lower().replace(" ", "_") for c in old.columns]
+        old = _read_existing_csv(ptf_path)
+        if not old.empty and {"part_number", "type", "count"}.issubset(old.columns):
+            combined = pd.concat([old, ptf_new], ignore_index=True)
+        else:
+            combined = ptf_new.copy()
+        if not combined.empty:
+            combined["part_number"] = combined["part_number"].map(normalize_part_number)
+            combined["type"] = combined["type"].map(normalize_type)
+            combined = combined[(combined["part_number"] != "") & (combined["type"] != "")].copy()
+            combined["count"] = pd.to_numeric(combined["count"], errors="coerce").fillna(0).astype(int)
 
-        combined = pd.concat([old, ptf_new], ignore_index=True)
-        combined["part_number"] = combined["part_number"].astype(str).str.strip()
-        combined["type"] = combined["type"].astype(str).str.strip()
-        combined["count"] = pd.to_numeric(combined["count"], errors="coerce").fillna(0).astype(int)
+            grouped = (
+                combined.groupby(["part_number", "type"], as_index=False)["count"]
+                .sum()
+            )
 
-        grouped = (
-            combined.groupby(["part_number", "type"], as_index=False)["count"]
-            .sum()
-        )
+            totals = grouped.groupby("part_number")["count"].transform("sum")
+            grouped["pct"] = (grouped["count"] / totals).round(4)
 
-        totals = grouped.groupby("part_number")["count"].transform("sum")
-        grouped["pct"] = (grouped["count"] / totals).round(4)
-
-        ptf_df = grouped.sort_values(
-            ["part_number", "count", "type"],
-            ascending=[True, False, True],
-        )
+            ptf_df = grouped.sort_values(
+                ["part_number", "count", "type"],
+                ascending=[True, False, True],
+            )
+        else:
+            ptf_df = pd.DataFrame(columns=["part_number", "type", "count", "pct"])
     else:
         if not ptf_new.empty:
             ptf_df = ptf_new.sort_values(
@@ -478,23 +508,25 @@ def mine_rules(
     dupe_path = out_dir / "duplicate_parts.csv"
 
     if append_mode and dupe_path.exists():
-        old = pd.read_csv(dupe_path)
-        old.columns = [str(c).strip().lower().replace(" ", "_") for c in old.columns]
-
-        combined = pd.concat([old, dupe_new], ignore_index=True)
+        old = _read_existing_csv(dupe_path)
+        if not old.empty and {"part_number", "types"}.issubset(old.columns):
+            combined = pd.concat([old, dupe_new], ignore_index=True)
+        else:
+            combined = dupe_new.copy()
 
         merged: dict[str, set[str]] = {}
-        for _, r in combined.iterrows():
-            p = normalize_part_number(r.get("part_number"))
-            if not p:
-                continue
+        if not combined.empty:
+            for raw_part, raw_types in zip(combined["part_number"].tolist(), combined["types"].tolist()):
+                p = normalize_part_number(raw_part)
+                if not p:
+                    continue
 
-            types_raw = str(r.get("types") or "")
-            tset = {normalize_type(t) for t in types_raw.split("+") if normalize_type(t)}
-            if not tset:
-                continue
+                types_raw = str(raw_types or "")
+                tset = {normalize_type(t) for t in types_raw.split("+") if normalize_type(t)}
+                if not tset:
+                    continue
 
-            merged.setdefault(p, set()).update(tset)
+                merged.setdefault(p, set()).update(tset)
 
         final_rows = [
             {"part_number": p, "types": "+".join(sorted(ts))}
@@ -519,16 +551,17 @@ def mine_rules(
     # -----------------------------
     expanded_rows = []
 
-    for _, r in dupe_df.iterrows():
-        part = str(r["part_number"]).strip()
+    if not dupe_df.empty:
+        for raw_part, raw_types in zip(dupe_df["part_number"].tolist(), dupe_df["types"].tolist()):
+            part = str(raw_part).strip()
 
-        for t in str(r["types"]).split("+"):
-            t = t.strip()
-            if t:
-                expanded_rows.append({
-                    "part_number": part,
-                    "type": t,
-                })
+            for t in str(raw_types).split("+"):
+                t = t.strip()
+                if t:
+                    expanded_rows.append({
+                        "part_number": part,
+                        "type": t,
+                    })
 
     expanded_df = pd.DataFrame(expanded_rows)
     expanded_path = out_dir / "duplicate_parts_expanded.csv"
