@@ -20,10 +20,13 @@ def _ensure_stub_modules():
     except ImportError:
         pyside = types.ModuleType("PySide6")
         qtcore = types.ModuleType("PySide6.QtCore")
+        qtgui = types.ModuleType("PySide6.QtGui")
         qtwidgets = types.ModuleType("PySide6.QtWidgets")
 
         class _Qt:
             AlignCenter = 0
+            WidgetWithChildrenShortcut = 0
+            WindowShortcut = 0
 
         class _QProcess:
             NotRunning = 0
@@ -34,10 +37,27 @@ def _ensure_stub_modules():
         qtcore.Qt = _Qt
         qtcore.QProcess = _QProcess
 
+        class _QKeySequence:
+            def __init__(self, seq):
+                self.seq = seq
+
+        class _QShortcut:
+            def __init__(self, seq, parent):
+                self.seq = seq
+                self.parent = parent
+                self.activated = types.SimpleNamespace(connect=lambda _fn: None)
+
+            def setContext(self, ctx):
+                pass
+
+        qtgui.QKeySequence = _QKeySequence
+        qtgui.QShortcut = _QShortcut
+
         class _DummyWidget:
-            pass
+            ExtendedSelection = 0
 
         for name in [
+            "QAbstractItemView",
             "QApplication",
             "QHBoxLayout",
             "QLabel",
@@ -62,11 +82,13 @@ def _ensure_stub_modules():
 
         sys.modules["PySide6"] = pyside
         sys.modules["PySide6.QtCore"] = qtcore
+        sys.modules["PySide6.QtGui"] = qtgui
         sys.modules["PySide6.QtWidgets"] = qtwidgets
 
 
 _ensure_stub_modules()
 
+import output_editor  # noqa: E402
 import parser  # noqa: E402
 import parser_gui  # noqa: E402
 import rules_io  # noqa: E402
@@ -465,7 +487,7 @@ class TestGuiRulePersistence(unittest.TestCase):
         self.assertEqual(item0.text, "✓ [Corrected -> A-999] A-111 (FIRST)")
         self.assertEqual(win.status_unknowns.value, "2 (1 saved — re-run to refresh)")
 
-    def test_load_output_preview_shows_truncation_notice_above_500_rows(self):
+    def test_load_output_preview_loads_all_rows_without_truncation(self):
         class _LabelStub:
             def __init__(self):
                 self.value = None
@@ -477,6 +499,9 @@ class TestGuiRulePersistence(unittest.TestCase):
             def __init__(self):
                 self.rows = 0
                 self.cols = 0
+
+            def blockSignals(self, _flag):
+                pass
 
             def clear(self):
                 pass
@@ -506,21 +531,90 @@ class TestGuiRulePersistence(unittest.TestCase):
                 output_table=_TableStub(),
                 status_rows=_LabelStub(),
                 preview_header_label=_LabelStub(),
+                output_doc=output_editor.OutputTableDocument(),
+                _updating_table=False,
+                _update_output_action_states=lambda: None,
                 logs=[],
             )
             win.log = win.logs.append
+            win._render_output_table = (
+                lambda select_rows=None, focus_col=None: parser_gui.MainWindow._render_output_table(
+                    win, select_rows=select_rows, focus_col=focus_col
+                )
+            )
 
             win.current_output_xlsx = big_xlsx
             parser_gui.MainWindow.load_output_preview(win)
             self.assertEqual(win.status_rows.value, "505")
-            self.assertEqual(win.output_table.rows, 500)
-            self.assertEqual(win.preview_header_label.value, "Parsed Output Preview (showing first 500 of 505 rows)")
+            self.assertEqual(win.output_table.rows, 505)
+            self.assertEqual(len(win.output_doc.rows), 505)
+            self.assertFalse(win.output_doc.is_dirty)
 
             win.current_output_xlsx = small_xlsx
             parser_gui.MainWindow.load_output_preview(win)
             self.assertEqual(win.status_rows.value, "10")
             self.assertEqual(win.output_table.rows, 10)
-            self.assertEqual(win.preview_header_label.value, "Parsed Output Preview")
+            self.assertEqual(len(win.output_doc.rows), 10)
+
+    def test_gui_duplicate_set_type_and_save_output_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_xlsx = Path(tmp) / "sample_output.xlsx"
+            headers = ["Amount", "Type", "Part #", "P.O. Number", "Notes", "Boxes/PC"]
+            rows = [
+                ["2", "", "A-100 (BOLT)", "613938", "", ""],
+                ["5", "B", "A-200 (WASHER)", "", "", ""],
+            ]
+            output_editor.save_output_workbook(out_xlsx, headers, rows)
+
+            doc = output_editor.OutputTableDocument()
+            loaded_h, loaded_r = output_editor.load_output_workbook(out_xlsx)
+            doc.load(loaded_h, loaded_r)
+
+            selected_holder = {"rows": [0], "col": 1}
+            renders = []
+            logs = []
+            status_msgs = []
+            action_updates = []
+
+            table_stub = types.SimpleNamespace(
+                currentColumn=lambda: selected_holder["col"],
+                setFocus=lambda: None,
+                hasFocus=lambda: False,
+                clearFocus=lambda: None,
+            )
+
+            win = types.SimpleNamespace(
+                current_output_xlsx=out_xlsx,
+                output_doc=doc,
+                output_table=table_stub,
+                _selected_output_rows=lambda: list(selected_holder["rows"]),
+                _render_output_table=lambda select_rows=None, focus_col=None: (
+                    renders.append((select_rows, focus_col)),
+                    selected_holder.__setitem__("rows", select_rows or []),
+                ),
+                _update_output_action_states=lambda: action_updates.append(doc.is_dirty),
+                _show_status_message=lambda text, timeout_ms=5000: status_msgs.append(text),
+                log=logs.append,
+            )
+
+            parser_gui.MainWindow.duplicate_selected_rows(win)
+            self.assertEqual(len(doc.rows), 3)
+            self.assertEqual(selected_holder["rows"], [1])
+            self.assertTrue(doc.is_dirty)
+
+            parser_gui.MainWindow.apply_type_to_selected_rows(win, "LBL")
+            self.assertEqual(doc.rows[1][1], "LBL")
+            self.assertEqual(doc.rows[0][1], "")
+
+            # Save writes updated Excel file and clears dirty state
+            parser_gui.MainWindow.save_output_changes(win)
+            self.assertFalse(doc.is_dirty)
+
+            reloaded_h, reloaded_r = output_editor.load_output_workbook(out_xlsx)
+            self.assertEqual(reloaded_h, headers)
+            self.assertEqual(len(reloaded_r), 3)
+            self.assertEqual(reloaded_r[1][1], "LBL")
+            self.assertEqual(reloaded_r[1][2], "A-100 (BOLT)")
 
     def test_on_parser_finished_toggles_state_and_reloads_only_on_success(self):
         class _ProcStub:
@@ -542,7 +636,7 @@ class TestGuiRulePersistence(unittest.TestCase):
             win = types.SimpleNamespace(
                 parser_process=_ProcStub(),
                 _set_running_state=running_states.append,
-                reload_outputs=lambda: reloads.append(True),
+                reload_outputs=lambda force=False: reloads.append(force),
                 _show_status_message=lambda text, timeout_ms=5000: status_msgs.append(text),
                 log=logs.append,
             )
@@ -566,6 +660,120 @@ class TestGuiRulePersistence(unittest.TestCase):
             self.assertEqual(len(critical_calls), 1)
         finally:
             parser_gui.QMessageBox.critical = orig_critical
+
+
+class TestOutputEditor(unittest.TestCase):
+    def test_workbook_roundtrip_preserves_all_rows_types_and_closes_handle(self):
+        from openpyxl import load_workbook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "roundtrip_output.xlsx"
+            headers = list(output_editor.DEFAULT_HEADERS)
+            rows = [
+                [str(i), "LBL" if i % 2 == 0 else "", f"A-{i:05d} (PART {i})", f"00613{i}", "", ""]
+                for i in range(1, 510)
+            ]
+            output_editor.save_output_workbook(xlsx, headers, rows)
+
+            # Verify Amount is written as integer and P.O. Number stays a string with leading zeros
+            wb = load_workbook(xlsx, data_only=True)
+            try:
+                ws = wb.active
+                self.assertEqual(ws.cell(row=2, column=1).value, 1)
+                self.assertIsInstance(ws.cell(row=2, column=1).value, int)
+                self.assertEqual(ws.cell(row=2, column=4).value, "006131")
+                self.assertIsInstance(ws.cell(row=2, column=4).value, str)
+            finally:
+                wb.close()
+
+            loaded_headers, loaded_rows = output_editor.load_output_workbook(xlsx)
+            self.assertEqual(loaded_headers, headers)
+            self.assertEqual(len(loaded_rows), 509)
+            self.assertEqual(loaded_rows[0], ["1", "", "A-00001 (PART 1)", "006131", "", ""])
+            self.assertEqual(loaded_rows[-1][0], "509")
+
+    def test_document_edit_duplicate_delete_type_undo_redo_and_cap(self):
+        doc = output_editor.OutputTableDocument(max_undo=3)
+        headers = list(output_editor.DEFAULT_HEADERS)
+        doc.load(headers, [
+            ["1", "", "A-100", "111", "", ""],
+            ["2", "B", "A-200", "111", "", ""],
+            ["3", "", "A-300", "111", "", ""],
+            ["4", "", "A-400", "111", "", ""],
+        ])
+        self.assertFalse(doc.is_dirty)
+        self.assertFalse(doc.can_undo)
+
+        # Cell edit + undo back to clean + redo
+        self.assertFalse(doc.set_cell(0, 3, "111"))  # unchanged
+        self.assertFalse(doc.is_dirty)
+        self.assertTrue(doc.set_cell(0, 3, "999"))
+        self.assertTrue(doc.is_dirty)
+        self.assertTrue(doc.undo())
+        self.assertFalse(doc.is_dirty)
+        self.assertEqual(doc.rows[0][3], "111")
+        self.assertTrue(doc.redo())
+        self.assertTrue(doc.is_dirty)
+        self.assertEqual(doc.rows[0][3], "999")
+        doc.undo()
+
+        # Duplicate single row 3 times sequentially (Ctrl+= x3 workflow)
+        sel = [0]
+        for _ in range(3):
+            sel = doc.duplicate_rows(sel)
+        self.assertEqual(len(doc.rows), 7)
+        self.assertEqual(sel, [3])
+        self.assertEqual([r[2] for r in doc.rows[:4]], ["A-100", "A-100", "A-100", "A-100"])
+
+        # Undo cap enforced at max_undo=3
+        self.assertEqual(len(doc.undo_stack), 3)
+        doc.undo()
+        doc.undo()
+        doc.undo()
+        self.assertFalse(doc.can_undo)
+        self.assertEqual(len(doc.rows), 4)
+
+        # Multi-row duplicate inserts copy right after each selected row
+        new_indices = doc.duplicate_rows([1, 3, 99])
+        self.assertEqual(new_indices, [2, 5])
+        self.assertEqual(
+            [r[2] for r in doc.rows],
+            ["A-100", "A-200", "A-200", "A-300", "A-400", "A-400"],
+        )
+        doc.undo()
+        self.assertEqual(len(doc.rows), 4)
+
+        # Delete multi-row and undo
+        next_row = doc.delete_rows([1, 2])
+        self.assertEqual(next_row, 1)
+        self.assertEqual([r[2] for r in doc.rows], ["A-100", "A-400"])
+        doc.undo()
+        self.assertEqual(len(doc.rows), 4)
+
+        # Set Type across multiple rows + Clear + no-op does not push undo
+        self.assertEqual(doc.set_type_for_rows([0, 2, 3], "driveline"), 3)
+        self.assertEqual([r[1] for r in doc.rows], ["DRIVELINE", "B", "DRIVELINE", "DRIVELINE"])
+        undo_depth = len(doc.undo_stack)
+        self.assertEqual(doc.set_type_for_rows([0, 2], "DRIVELINE"), 0)
+        self.assertEqual(len(doc.undo_stack), undo_depth)
+
+        # Clear type
+        self.assertEqual(doc.set_type_for_rows([0], ""), 1)
+        self.assertEqual(doc.rows[0][1], "")
+
+        # mark_saved clears dirty flag; further edit dirties; undo returns clean
+        doc.mark_saved()
+        self.assertFalse(doc.is_dirty)
+        doc.set_type_for_rows([0], "BH")
+        self.assertTrue(doc.is_dirty)
+        doc.undo()
+        self.assertFalse(doc.is_dirty)
+
+        # Missing Type column raises ValueError
+        no_type_doc = output_editor.OutputTableDocument()
+        no_type_doc.load(["Amount", "Part #"], [["1", "A-1"]])
+        with self.assertRaises(ValueError):
+            no_type_doc.set_type_for_rows([0], "LBL")
 
 
 class TestToolsScripts(unittest.TestCase):

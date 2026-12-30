@@ -4,7 +4,14 @@ from typing import Optional
 
 import pandas as pd
 from PySide6.QtCore import QProcess, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 
+from output_editor import (
+    QUICK_TYPES,
+    OutputTableDocument,
+    load_output_workbook,
+    save_output_workbook,
+)
 from rules_io import (
     HYPHENS_RE,
     add_manual_duplicate_rule,
@@ -19,6 +26,7 @@ from rules_io import (
     write_rule_csv,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QHBoxLayout,
     QLabel,
@@ -83,12 +91,16 @@ class MainWindow(QMainWindow):
         self.current_audit_df = pd.DataFrame()
         self.parser_process: Optional[QProcess] = None
         self.resolved_unknown_indices: set[int] = set()
+        self.output_doc = OutputTableDocument()
+        self._updating_table = False
+        self._shortcuts: list[QShortcut] = []
 
         self.base_dir = Path(__file__).resolve().parent
         self.rules_dir = self.base_dir / "Rules"
         self.parser_path = self.base_dir / "parser.py"
 
         self._build_ui()
+        self._setup_shortcuts()
         self.refresh_rule_counts()
 
     def _build_ui(self):
@@ -154,10 +166,74 @@ class MainWindow(QMainWindow):
 
         # Middle panel
         middle = QWidget()
+        self.middle_panel = middle
         middle_layout = QVBoxLayout(middle)
         self.preview_header_label = QLabel("Parsed Output Preview")
         middle_layout.addWidget(self.preview_header_label)
+
+        # Toolbar Row 1: Row Edit / Undo / Redo / Save
+        edit_bar = QHBoxLayout()
+        self.dup_row_btn = QPushButton("Duplicate Row (Ctrl+=)")
+        self.dup_row_btn.clicked.connect(self.duplicate_selected_rows)
+
+        self.del_row_btn = QPushButton("Delete Row (Ctrl+-)")
+        self.del_row_btn.clicked.connect(self.delete_selected_rows)
+
+        self.undo_btn = QPushButton("Undo (Ctrl+Z)")
+        self.undo_btn.clicked.connect(self.undo_output_edit)
+
+        self.redo_btn = QPushButton("Redo (Ctrl+Y)")
+        self.redo_btn.clicked.connect(self.redo_output_edit)
+
+        self.save_output_btn = QPushButton("Push to Output (Ctrl+S)")
+        self.save_output_btn.clicked.connect(self.save_output_changes)
+
+        edit_bar.addWidget(self.dup_row_btn)
+        edit_bar.addWidget(self.del_row_btn)
+        edit_bar.addWidget(self.undo_btn)
+        edit_bar.addWidget(self.redo_btn)
+        edit_bar.addStretch(1)
+        edit_bar.addWidget(self.save_output_btn)
+        middle_layout.addLayout(edit_bar)
+
+        # Toolbar Row 2: Quick Type buttons + custom type selector
+        type_bar = QHBoxLayout()
+        type_bar.addWidget(QLabel("Set Type:"))
+        self.quick_type_buttons: list[QPushButton] = []
+        for typ in QUICK_TYPES:
+            btn = QPushButton(typ)
+            btn.setStyleSheet("QPushButton { padding: 2px 6px; }")
+            btn.clicked.connect(lambda _checked=False, t=typ: self.apply_type_to_selected_rows(t))
+            type_bar.addWidget(btn)
+            self.quick_type_buttons.append(btn)
+
+        clear_type_btn = QPushButton("Clear")
+        clear_type_btn.setStyleSheet("QPushButton { padding: 2px 6px; }")
+        clear_type_btn.clicked.connect(lambda _checked=False: self.apply_type_to_selected_rows(""))
+        type_bar.addWidget(clear_type_btn)
+        self.quick_type_buttons.append(clear_type_btn)
+
+        self.custom_type_combo = QComboBox()
+        self.custom_type_combo.setEditable(True)
+        self.custom_type_combo.addItems(["BX", "BOX", "BAG", "CASE", "KIT", "PALLET"])
+        self.custom_type_combo.setCurrentText("")
+        line_edit = self.custom_type_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText("Custom...")
+            line_edit.returnPressed.connect(self.apply_custom_type_to_selected_rows)
+        self.custom_type_combo.setMaximumWidth(95)
+        type_bar.addWidget(self.custom_type_combo)
+
+        self.apply_custom_type_btn = QPushButton("Set")
+        self.apply_custom_type_btn.setStyleSheet("QPushButton { padding: 2px 6px; }")
+        self.apply_custom_type_btn.clicked.connect(self.apply_custom_type_to_selected_rows)
+        type_bar.addWidget(self.apply_custom_type_btn)
+        type_bar.addStretch(1)
+        middle_layout.addLayout(type_bar)
+
         self.output_table = QTableWidget()
+        self.output_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.output_table.itemChanged.connect(self._on_output_item_changed)
         middle_layout.addWidget(self.output_table)
         splitter.addWidget(middle)
 
@@ -213,7 +289,8 @@ class MainWindow(QMainWindow):
         self.duplicate_part_edit.setPlaceholderText("Part number for duplicate rule")
 
         self.duplicate_type_combo = QComboBox()
-        self.duplicate_type_combo.addItems(["B", "TAG", "BL", "LBL", "K1", "K2", "K3"])
+        self.duplicate_type_combo.setEditable(True)
+        self.duplicate_type_combo.addItems(QUICK_TYPES)
 
         self.add_duplicate_btn = QPushButton("Add duplicate type for selected part")
         self.add_duplicate_btn.clicked.connect(self.add_selected_duplicate_rule)
@@ -255,6 +332,26 @@ class MainWindow(QMainWindow):
         splitter.setSizes([300, 650, 450])
 
         self.setCentralWidget(root)
+        self._update_output_action_states()
+
+    def _setup_shortcuts(self):
+        self._shortcuts = []
+
+        def _bind(seq: str, slot, parent, context):
+            sc = QShortcut(QKeySequence(seq), parent)
+            sc.setContext(context)
+            sc.activated.connect(slot)
+            self._shortcuts.append(sc)
+
+        # Scoped to the preview panel so Ctrl+Z in right-panel text boxes keeps native text undo.
+        _bind("Ctrl+=", self.duplicate_selected_rows, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+        _bind("Ctrl++", self.duplicate_selected_rows, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+        _bind("Ctrl+-", self.delete_selected_rows, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+        _bind("Ctrl+Z", self.undo_output_edit, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+        _bind("Ctrl+Y", self.redo_output_edit, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+        _bind("Ctrl+Shift+Z", self.redo_output_edit, self.middle_panel, Qt.WidgetWithChildrenShortcut)
+
+        _bind("Ctrl+S", self.save_output_changes, self, Qt.WindowShortcut)
 
     def log(self, text: str):
         self.log_box.append(text)
@@ -275,12 +372,32 @@ class MainWindow(QMainWindow):
         if bar is not None:
             bar.showMessage(text, timeout_ms)
 
+    def _confirm_discard_unsaved_output(self) -> bool:
+        if not self.output_doc.is_dirty:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Unsaved Output Edits",
+            "You have unsaved changes in the output preview. Discard them?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return reply == QMessageBox.Yes
+
     def _set_running_state(self, running: bool):
         self.open_btn.setEnabled(not running)
         self.run_btn.setEnabled(not running)
         self.refresh_btn.setEnabled(not running)
         self.drop_area.setEnabled(not running)
+        self.dup_row_btn.setEnabled(not running)
+        self.del_row_btn.setEnabled(not running)
         self.run_btn.setText("Running..." if running else "Run Parser")
+        if running:
+            self.undo_btn.setEnabled(False)
+            self.redo_btn.setEnabled(False)
+            self.save_output_btn.setEnabled(False)
+        else:
+            self._update_output_action_states()
 
     def run_parser(self):
         if self.parser_process is not None and self.parser_process.state() != QProcess.NotRunning:
@@ -293,6 +410,9 @@ class MainWindow(QMainWindow):
 
         if not self.parser_path.exists():
             QMessageBox.critical(self, "Missing parser.py", f"Could not find parser.py at:\n{self.parser_path}")
+            return
+
+        if not self._confirm_discard_unsaved_output():
             return
 
         self.log("Running parser...")
@@ -342,16 +462,21 @@ class MainWindow(QMainWindow):
             return
 
         self._show_status_message("Parser finished")
-        self.reload_outputs()
+        self.reload_outputs(force=True)
 
     def closeEvent(self, event):
+        if not self._confirm_discard_unsaved_output():
+            event.ignore()
+            return
         if self.parser_process is not None and self.parser_process.state() != QProcess.NotRunning:
             self.parser_process.terminate()
             self.parser_process.waitForFinished(2000)
         super().closeEvent(event)
 
-    def reload_outputs(self):
+    def reload_outputs(self, force: bool = False):
         if not self.current_pdf:
+            return
+        if not force and not self._confirm_discard_unsaved_output():
             return
 
         self.current_output_xlsx = self.current_pdf.with_name(self.current_pdf.stem + "_output.xlsx")
@@ -366,31 +491,196 @@ class MainWindow(QMainWindow):
         self.load_correction_audit_summary()
         self.refresh_rule_counts()
 
+    def _selected_output_rows(self) -> list[int]:
+        selected = sorted({idx.row() for idx in self.output_table.selectedIndexes() if idx.row() >= 0})
+        if selected:
+            return selected
+        current = self.output_table.currentRow()
+        return [current] if current >= 0 else []
+
+    def _update_output_action_states(self):
+        dirty = self.output_doc.is_dirty
+        if dirty:
+            self.preview_header_label.setText("Parsed Output Preview — ● Unsaved changes")
+        else:
+            self.preview_header_label.setText("Parsed Output Preview")
+
+        self.undo_btn.setEnabled(self.output_doc.can_undo)
+        self.redo_btn.setEnabled(self.output_doc.can_redo)
+        can_save = bool(self.current_output_xlsx and dirty)
+        self.save_output_btn.setEnabled(can_save)
+        if dirty:
+            self.save_output_btn.setStyleSheet("QPushButton { font-weight: bold; }")
+        else:
+            self.save_output_btn.setStyleSheet("")
+
+    def _render_output_table(
+        self,
+        select_rows: Optional[list[int]] = None,
+        focus_col: Optional[int] = None,
+    ):
+        self._updating_table = True
+        self.output_table.blockSignals(True)
+        try:
+            headers = self.output_doc.headers
+            rows = self.output_doc.rows
+            self.output_table.clear()
+            self.output_table.setColumnCount(len(headers))
+            if headers:
+                self.output_table.setHorizontalHeaderLabels(headers)
+            self.output_table.setRowCount(len(rows))
+            for r_idx, row in enumerate(rows):
+                for c_idx, value in enumerate(row):
+                    self.output_table.setItem(r_idx, c_idx, QTableWidgetItem(value))
+
+            if select_rows:
+                valid_rows = [r for r in select_rows if 0 <= r < len(rows)]
+                if valid_rows and headers:
+                    col = focus_col if focus_col is not None and 0 <= focus_col < len(headers) else 0
+                    self.output_table.clearSelection()
+                    self.output_table.setCurrentCell(valid_rows[0], col)
+                    for r in valid_rows:
+                        self.output_table.selectRow(r)
+        finally:
+            self.output_table.blockSignals(False)
+            self._updating_table = False
+
+        self.status_rows.setText(str(len(self.output_doc.rows)))
+        self._update_output_action_states()
+
+    def _on_output_item_changed(self, item: QTableWidgetItem):
+        if self._updating_table or item is None:
+            return
+        if self.output_doc.set_cell(item.row(), item.column(), item.text()):
+            self._update_output_action_states()
+
+    def duplicate_selected_rows(self):
+        rows = self._selected_output_rows()
+        if not rows:
+            self._show_status_message("Select a row in the output preview first.")
+            return
+        col = max(self.output_table.currentColumn(), 0)
+        new_rows = self.output_doc.duplicate_rows(rows)
+        if not new_rows:
+            return
+        self._render_output_table(select_rows=new_rows, focus_col=col)
+        self.output_table.setFocus()
+        msg = f"Duplicated {len(new_rows)} row(s)"
+        self.log(msg)
+        self._show_status_message(msg)
+
+    def delete_selected_rows(self):
+        rows = self._selected_output_rows()
+        if not rows:
+            self._show_status_message("Select one or more rows in the output preview first.")
+            return
+        col = max(self.output_table.currentColumn(), 0)
+        next_row = self.output_doc.delete_rows(rows)
+        select = [next_row] if next_row is not None else None
+        self._render_output_table(select_rows=select, focus_col=col)
+        self.output_table.setFocus()
+        msg = f"Deleted {len(rows)} row(s)"
+        self.log(msg)
+        self._show_status_message(msg)
+
+    def apply_type_to_selected_rows(self, type_value: str):
+        rows = self._selected_output_rows()
+        if not rows:
+            self._show_status_message("Select one or more rows in the output preview first.")
+            return
+        try:
+            changed = self.output_doc.set_type_for_rows(rows, type_value)
+        except ValueError as e:
+            QMessageBox.warning(self, "Cannot set type", str(e))
+            self.log(f"Failed setting type: {e}")
+            return
+
+        label = str(type_value or "").strip().upper() or "(blank)"
+        if changed > 0:
+            self._render_output_table(select_rows=rows, focus_col=self.output_doc.type_column_index())
+            msg = f"Set Type to {label} on {changed} row(s)"
+        else:
+            msg = f"Selected row(s) already have Type {label}"
+        self.output_table.setFocus()
+        self.log(msg)
+        self._show_status_message(msg)
+
+    def apply_custom_type_to_selected_rows(self):
+        val = self.custom_type_combo.currentText().strip().upper()
+        if not val:
+            self._show_status_message("Enter a custom type first.")
+            return
+        self.apply_type_to_selected_rows(val)
+
+    def undo_output_edit(self):
+        if not self.output_doc.undo():
+            self._show_status_message("Nothing to undo.")
+            return
+        self._render_output_table()
+        self.output_table.setFocus()
+        self._show_status_message("Undid last output edit")
+
+    def redo_output_edit(self):
+        if not self.output_doc.redo():
+            self._show_status_message("Nothing to redo.")
+            return
+        self._render_output_table()
+        self.output_table.setFocus()
+        self._show_status_message("Redid output edit")
+
+    def save_output_changes(self):
+        if not self.current_output_xlsx:
+            QMessageBox.warning(self, "No output file", "Run the parser on a PDF first.")
+            return
+
+        if hasattr(self.output_table, "hasFocus") and self.output_table.hasFocus():
+            self.output_table.clearFocus()
+
+        try:
+            save_output_workbook(
+                self.current_output_xlsx,
+                self.output_doc.headers,
+                self.output_doc.rows,
+            )
+        except PermissionError as e:
+            QMessageBox.critical(
+                self,
+                "File in use",
+                f"Could not save {self.current_output_xlsx.name}.\n"
+                "Close the Excel file if it is open in Excel and try again.\n\n"
+                f"{e}",
+            )
+            self.log(f"Failed saving output workbook (file locked): {e}")
+            return
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                "Save failed",
+                f"Could not save {self.current_output_xlsx.name}:\n{e}",
+            )
+            self.log(f"Failed saving output workbook: {e}")
+            return
+
+        self.output_doc.mark_saved()
+        self._update_output_action_states()
+        msg = f"Saved {len(self.output_doc.rows)} rows to {self.current_output_xlsx.name}"
+        self.log(msg)
+        self._show_status_message(msg)
+
     def load_output_preview(self):
-        self.output_table.clear()
         if not self.current_output_xlsx or not self.current_output_xlsx.exists():
-            self.status_rows.setText("0")
+            self.output_doc.clear()
+            self._render_output_table()
             return
 
         try:
-            df = pd.read_excel(self.current_output_xlsx)
+            headers, rows = load_output_workbook(self.current_output_xlsx)
         except Exception as e:
             self.log(f"Failed reading output workbook: {e}")
             return
 
-        self.status_rows.setText(str(len(df)))
-        if len(df) > 500:
-            self.preview_header_label.setText(f"Parsed Output Preview (showing first 500 of {len(df)} rows)")
-        else:
-            self.preview_header_label.setText("Parsed Output Preview")
-        preview = df.head(500)
-        self.output_table.setColumnCount(len(df.columns))
-        self.output_table.setHorizontalHeaderLabels([str(c) for c in df.columns])
-        self.output_table.setRowCount(len(preview))
-        for r_idx, (_, row) in enumerate(preview.iterrows()):
-            for c_idx, value in enumerate(row.tolist()):
-                self.output_table.setItem(r_idx, c_idx, QTableWidgetItem("" if pd.isna(value) else str(value)))
-
+        self.output_doc.load(headers, rows)
+        self._render_output_table()
         self.output_table.resizeColumnsToContents()
 
     def load_unknowns(self):
